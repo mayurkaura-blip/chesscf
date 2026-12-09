@@ -6,236 +6,334 @@ import { useApp } from '../App'
 import { AGENTS } from '../data/agents'
 import { LEVELS } from '../data/levels'
 import { getBestMove } from '../utils/chessAI'
-import ChatDrawer from '../components/ChatDrawer'
-import VoiceBar from '../components/VoiceBar'
 import GameOverModal from '../components/GameOverModal'
 
-const SYM = { wK:'♔',wQ:'♕',wR:'♖',wB:'♗',wN:'♘',wP:'♙',bK:'♚',bQ:'♛',bR:'♜',bB:'♝',bN:'♞',bP:'♟' }
-function fmt(ms) { const s=Math.max(0,Math.floor(ms/1000)); return `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}` }
+function fmt(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+}
 
 export default function GameScreen() {
-  const { profile, updateProfile, openAuth, authed } = useApp()
+  const { profile, updateProfile } = useApp()
   const nav = useNavigate()
   const [params] = useSearchParams()
 
-  // Config
   const agentId = params.get('agent') || 'pawn-e'
-  const levelId = parseInt(params.get('level') || '1')
-  const agent = AGENTS.find(a => a.id===agentId) || AGENTS.find(a=>a.level===levelId) || AGENTS[0]
-  const level = LEVELS.find(l=>l.id===agent.level) || LEVELS[0]
-  const playerColor = 'white'
-  const timeControl = 600
+  const levelId  = parseInt(params.get('level') || '1')
+  const agent    = AGENTS.find(a => a.id === agentId) || AGENTS.find(a => a.level === levelId) || AGENTS[0]
+  const level    = LEVELS.find(l => l.id === agent.level) || LEVELS[0]
   const playerTurn = 'w'
-  const aiTurn = 'b'
+  const aiTurn     = 'b'
+  const TIME = 600
 
-  // Board size responsive
-  const [boardSize, setBoardSize] = useState(() =>
-    Math.min(window.innerWidth - 20, Math.floor((window.innerHeight - 240) * 0.95))
+  // Board size — fills available vertical space
+  const [bSize, setBSize] = useState(() =>
+    Math.min(window.innerWidth - 32, window.innerHeight - 290, 540)
   )
   useEffect(() => {
-    const fn = () => setBoardSize(Math.min(window.innerWidth-20, Math.floor((window.innerHeight-240)*.95)))
+    const fn = () => setBSize(Math.min(window.innerWidth - 32, window.innerHeight - 290, 540))
     window.addEventListener('resize', fn)
     return () => window.removeEventListener('resize', fn)
   }, [])
 
-  // Game state
-  const chessRef = useRef(new Chess())
-  const [fen, setFen] = useState(chessRef.current.fen())
-  const [history, setHistory] = useState([])
-  const [aiThinking, setAiThinking] = useState(false)
-  const [gameOver, setGameOver] = useState(null)
-  const [showChat, setShowChat] = useState(false)
-  const [showVoice, setShowVoice] = useState(false)
-  const doneRef = useRef(false)
+  // Core chess state
+  const chess   = useRef(new Chess())
+  const [fen,     setFen]      = useState(chess.current.fen())
+  const [history, setHistory]  = useState([])
+  const [gameOver,setGameOver] = useState(null)
+  const [aiThink, setAiThink]  = useState(false)
+  const done = useRef(false)
+
+  // Click-to-move state
+  const [selSq,  setSelSq]  = useState(null)   // selected square
+  const [legalSq,setLegalSq]= useState([])      // legal target squares
+
+  // Clocks
   const clockRef = useRef(null)
-  const [clocks, setClocks] = useState({ w: timeControl*1000, b: timeControl*1000 })
+  const [clocks, setClocks] = useState({ w: TIME * 1000, b: TIME * 1000 })
+  const [lastMove,setLastMove] = useState(null)
 
-  // Captured pieces
-  const captured = { w:[], b:[] }
-  history.forEach(m => { if (m.captured) captured[m.color].push(m.captured) })
-  const myCapt  = captured.b  // pieces I took
-  const oppCapt = captured.w  // pieces agent took
-
+  // ── End game ──────────────────────────────────
   const endGame = useCallback((outcome, reason) => {
-    if (doneRef.current) return
-    doneRef.current = true
+    if (done.current) return
+    done.current = true
     clearInterval(clockRef.current)
-    const delta = outcome==='win'?15:outcome==='loss'?-15:3
+    const delta = outcome === 'win' ? 15 : outcome === 'loss' ? -15 : 3
     updateProfile({
-      wins:   profile.wins   + (outcome==='win' ?1:0),
-      losses: profile.losses + (outcome==='loss'?1:0),
-      draws:  profile.draws  + (outcome==='draw'?1:0),
+      wins:   profile.wins   + (outcome === 'win'  ? 1 : 0),
+      losses: profile.losses + (outcome === 'loss' ? 1 : 0),
+      draws:  profile.draws  + (outcome === 'draw' ? 1 : 0),
       elo: Math.max(100, profile.elo + delta),
     })
     setGameOver({ outcome, reason, eloDelta: delta })
   }, [profile, updateProfile])
 
   const checkEnd = useCallback(() => {
-    const c = chessRef.current
-    if (c.isCheckmate()) { endGame(c.turn()!==playerTurn?'win':'loss','Checkmate'); return true }
-    if (c.isStalemate()) { endGame('draw','Stalemate'); return true }
-    if (c.isDraw())      { endGame('draw',c.isThreefoldRepetition()?'Threefold Repetition':'Insufficient Material'); return true }
+    const c = chess.current
+    if (c.isCheckmate()) { endGame(c.turn() !== playerTurn ? 'win' : 'loss', 'Checkmate'); return true }
+    if (c.isStalemate()) { endGame('draw', 'Stalemate'); return true }
+    if (c.isDraw())      { endGame('draw', 'Draw'); return true }
     return false
   }, [playerTurn, endGame])
 
-  // Clock
+  // ── Clock tick ────────────────────────────────
   useEffect(() => {
-    if (gameOver || timeControl>=99999) return
+    if (gameOver) return
     clockRef.current = setInterval(() => {
-      const t = chessRef.current.turn()
+      const t = chess.current.turn()
       setClocks(p => {
         const nv = p[t] - 100
-        if (nv <= 0) { endGame(t===playerTurn?'loss':'win','Timeout'); return { ...p, [t]:0 } }
-        return { ...p, [t]:nv }
+        if (nv <= 0) { endGame(t === playerTurn ? 'loss' : 'win', 'Timeout'); return { ...p, [t]: 0 } }
+        return { ...p, [t]: nv }
       })
     }, 100)
     return () => clearInterval(clockRef.current)
-  }, [gameOver, timeControl, playerTurn, endGame])
+  }, [gameOver, playerTurn, endGame])
 
-  // Player move
-  const onDrop = (from, to) => {
-    if (gameOver || aiThinking || chessRef.current.turn()!==playerTurn) return false
-    const move = chessRef.current.move({ from, to, promotion:'q' })
-    if (!move) return false
-    setFen(chessRef.current.fen())
-    setHistory(chessRef.current.history({ verbose:true }))
+  // ── Shared move executor ───────────────────────
+  const execMove = useCallback((from, to) => {
+    const mv = chess.current.move({ from, to, promotion: 'q' })
+    if (!mv) return false
+    setLastMove({ from: mv.from, to: mv.to })
+    setFen(chess.current.fen())
+    setHistory(chess.current.history({ verbose: true }))
+    setSelSq(null)
+    setLegalSq([])
     checkEnd()
     return true
+  }, [checkEnd])
+
+  // ── Drag-to-move ──────────────────────────────
+  const onDrop = (from, to) => {
+    if (gameOver || aiThink || chess.current.turn() !== playerTurn) return false
+    return execMove(from, to)
   }
 
-  // AI move
-  const doAI = useCallback(async () => {
-    if (doneRef.current || chessRef.current.isGameOver()) return
-    setAiThinking(true)
-    const delay = 300 + Math.random()*600
-    await new Promise(r => setTimeout(r, delay))
-    const move = getBestMove(chessRef.current.fen(), level.depth, agent.agent_memory?.style_weights)
-    if (move && !doneRef.current) {
-      chessRef.current.move(move)
-      setFen(chessRef.current.fen())
-      setHistory(chessRef.current.history({ verbose:true }))
-      checkEnd()
+  // ── Click-to-move ─────────────────────────────
+  const onSquareClick = (sq) => {
+    if (gameOver || aiThink || chess.current.turn() !== playerTurn) return
+    const piece = chess.current.get(sq)
+
+    if (selSq) {
+      // Clicking a legal target → move
+      if (legalSq.includes(sq)) {
+        execMove(selSq, sq)
+        return
+      }
+      // Clicking own piece → re-select
+      if (piece && piece.color === playerTurn) {
+        const moves = chess.current.moves({ square: sq, verbose: true })
+        setSelSq(sq)
+        setLegalSq(moves.map(m => m.to))
+        return
+      }
+      // Clicking empty / enemy without move → deselect
+      setSelSq(null)
+      setLegalSq([])
+      return
     }
-    setAiThinking(false)
-  }, [level.depth, agent, checkEnd])
+
+    // Nothing selected yet — pick up own piece
+    if (piece && piece.color === playerTurn) {
+      const moves = chess.current.moves({ square: sq, verbose: true })
+      setSelSq(sq)
+      setLegalSq(moves.map(m => m.to))
+    }
+  }
+
+  // ── AI move ───────────────────────────────────
+  const doAI = useCallback(async () => {
+    if (done.current || chess.current.isGameOver()) return
+    setAiThink(true)
+    await new Promise(r => setTimeout(r, 350 + Math.random() * 550))
+    const mv = getBestMove(chess.current.fen(), level.depth)
+    if (mv && !done.current) {
+      const m = chess.current.move(mv)
+      if (m) {
+        setLastMove({ from: m.from, to: m.to })
+        setFen(chess.current.fen())
+        setHistory(chess.current.history({ verbose: true }))
+        checkEnd()
+      }
+    }
+    setAiThink(false)
+  }, [level.depth, checkEnd])
 
   useEffect(() => {
-    if (!gameOver && chessRef.current.turn()===aiTurn && !aiThinking) doAI()
-  }, [fen, gameOver, aiTurn, aiThinking, doAI])
+    if (!gameOver && chess.current.turn() === aiTurn && !aiThink) doAI()
+  }, [fen, gameOver, aiTurn, aiThink, doAI])
 
-  const isMyTurn = !gameOver && !aiThinking && chessRef.current.turn()===playerTurn
-  const inCheck  = chessRef.current.isCheck()
-
-  const resetGame = () => {
-    doneRef.current = false
-    chessRef.current = new Chess()
-    setFen(chessRef.current.fen())
+  // ── New game ──────────────────────────────────
+  const reset = () => {
+    done.current = false
+    chess.current = new Chess()
+    setFen(chess.current.fen())
     setHistory([])
-    setClocks({ w:timeControl*1000, b:timeControl*1000 })
+    setLastMove(null)
+    setSelSq(null)
+    setLegalSq([])
+    setClocks({ w: TIME * 1000, b: TIME * 1000 })
     setGameOver(null)
-    setAiThinking(false)
+    setAiThink(false)
   }
 
+  // ── Square highlight styles ───────────────────
+  const sqStyles = {}
+  if (lastMove) {
+    sqStyles[lastMove.from] = { background: 'rgba(255,255,100,0.22)' }
+    sqStyles[lastMove.to]   = { background: 'rgba(255,255,100,0.38)' }
+  }
+  if (selSq) {
+    sqStyles[selSq] = { background: 'rgba(100,160,255,0.55)' }
+  }
+  legalSq.forEach(sq => {
+    const occupied = chess.current.get(sq)
+    sqStyles[sq] = occupied
+      ? { background: 'radial-gradient(circle at center, rgba(100,160,255,0) 55%, rgba(100,160,255,0.45) 55%)' }
+      : { background: 'radial-gradient(circle at center, rgba(100,160,255,0.45) 30%, transparent 30%)' }
+  })
+  // Check highlight
+  if (chess.current.isCheck() && !gameOver) {
+    const board = chess.current.board()
+    for (let r = 0; r < 8; r++) {
+      for (let f = 0; f < 8; f++) {
+        const p = board[r][f]
+        if (p && p.type === 'k' && p.color === chess.current.turn()) {
+          sqStyles[`${'abcdefgh'[f]}${8 - r}`] = { background: 'rgba(220,50,50,0.55)' }
+        }
+      }
+    }
+  }
+
+  const isMyTurn = !gameOver && !aiThink && chess.current.turn() === playerTurn
+  const inCheck  = chess.current.isCheck()
+  const moveNum  = Math.ceil(history.length / 2)
+
+  // Pair moves for display
+  const movePairs = history.reduce((acc, m, i) => {
+    if (i % 2 === 0) acc.push([m])
+    else acc[acc.length - 1].push(m)
+    return acc
+  }, [])
+
   return (
-    <div className="game-root">
-      {/* Agent (opponent) bar */}
-      <div className="game-opp-bar" role="region" aria-label="Opponent">
-        <div className="player-info">
-          <div className={`player-av${!isMyTurn&&!gameOver?' active':''}`}
-            style={{background:`linear-gradient(135deg,${agent.color}30,${agent.color}10)`,'--brand':agent.color}}
-            aria-hidden="true">
-            {agent.icon}
-          </div>
-          <div>
-            <div className="player-name orb" style={{color:agent.color}}>{agent.name}</div>
-            <div className={`player-meta${aiThinking?' thinking':''}`}>
-              {aiThinking ? '⟳ Calculating...' : `ELO ${agent.elo} · Level ${agent.level}`}
-            </div>
-          </div>
+    <div className="cg-root">
+
+      {/* ── Top bar ── */}
+      <header className="cg-topbar">
+        <button className="cg-btn-icon" onClick={() => nav('/')} aria-label="Home">
+          ←
+        </button>
+        <div className="cg-topbar-info">
+          <span className="cg-topbar-name">{agent.icon} {agent.name}</span>
+          <span className="cg-topbar-sub">Level {agent.level} · ELO {agent.elo}</span>
         </div>
-        <div className={`chess-clock${!isMyTurn&&!gameOver?' my-turn':''}${clocks.b<30000?' danger':''}`}
-          aria-label={`Opponent clock: ${fmt(clocks.b)}`}>
+        <button className="cg-btn-new" onClick={reset}>New</button>
+      </header>
+
+      {/* ── Opponent row ── */}
+      <div className="cg-prow cg-opp">
+        <div className="cg-avatar">{agent.icon}</div>
+        <div className="cg-pinfo">
+          <span className="cg-pname">{agent.name}</span>
+          <span className="cg-pmeta">
+            {aiThink
+              ? <span className="cg-thinking-dot">⟳ thinking…</span>
+              : `ELO ${agent.elo}`
+            }
+          </span>
+        </div>
+        <div className={`cg-clock${!isMyTurn && !gameOver ? ' cg-clock-on' : ''}${clocks.b < 30000 ? ' cg-clock-low' : ''}`}>
           {fmt(clocks.b)}
         </div>
       </div>
 
-      {/* Opponent captured */}
-      <div className="captured-row" aria-hidden="true">
-        {oppCapt.map((t,i) => <span key={i}>{SYM[('b'+t.toUpperCase())]||''}</span>)}
-      </div>
-
-      {/* Board */}
-      <div className="board-area" role="main" aria-label="Chess board">
+      {/* ── Board ── */}
+      <main className="cg-board-area">
+        {aiThink && (
+          <div className="cg-pill cg-pill-think" role="status" aria-live="polite">
+            🤖 {agent.name} is thinking…
+          </div>
+        )}
+        {inCheck && !gameOver && (
+          <div className="cg-pill cg-pill-check" role="alert">♔ CHECK</div>
+        )}
         <Chessboard
-          id="chesscf-board"
+          id="cg-board"
           position={fen}
           onPieceDrop={onDrop}
-          boardWidth={Math.min(boardSize, 520)}
-          boardOrientation={playerColor}
+          onSquareClick={onSquareClick}
+          boardWidth={Math.max(bSize, 220)}
+          boardOrientation="white"
           arePiecesDraggable={isMyTurn}
-          customBoardStyle={{ borderRadius:'8px', boxShadow:'0 12px 48px rgba(0,0,0,.8), 0 0 30px rgba(255,106,0,.08)' }}
-          customDarkSquareStyle={{ backgroundColor:'#1A1A2E' }}
-          customLightSquareStyle={{ backgroundColor:'#2A2A4E' }}
-          customDropSquareStyle={{ boxShadow:'inset 0 0 1px 4px var(--brand)' }}
+          customSquareStyles={sqStyles}
+          customBoardStyle={{
+            borderRadius: '6px',
+            boxShadow: '0 6px 32px rgba(0,0,0,.7)',
+          }}
+          customDarkSquareStyle={{ backgroundColor: '#2d2d2d' }}
+          customLightSquareStyle={{ backgroundColor: '#efefef' }}
+          customDropSquareStyle={{ boxShadow: 'inset 0 0 2px 4px rgba(100,160,255,0.8)' }}
         />
-        {/* Overlays */}
-        <div className="board-overlay">
-          {aiThinking && (
-            <div className="board-badge board-badge-think" role="status" aria-live="polite">
-              🤖 {agent.name} is thinking...
-            </div>
-          )}
-          {inCheck && !gameOver && (
-            <div className="board-badge board-badge-check" role="alert">
-              ♔ CHECK!
-            </div>
-          )}
-        </div>
-        {showVoice && <VoiceBar onClose={() => setShowVoice(false)}/>}
-      </div>
+      </main>
 
-      {/* Player captured */}
-      <div className="captured-row" aria-hidden="true">
-        {myCapt.map((t,i) => <span key={i}>{SYM[('w'+t.toUpperCase())]||''}</span>)}
-      </div>
-
-      {/* Player bar */}
-      <div className="game-player-bar" role="region" aria-label="Your info">
-        <div className="player-info">
-          <div className={`player-av${isMyTurn?' active':''}`} aria-hidden="true"
-            style={{background:'linear-gradient(135deg,rgba(255,106,0,.3),rgba(255,106,0,.1))'}}>
-            ♟
-          </div>
-          <div>
-            <div className="player-name orb">@{profile.handle}</div>
-            <div className="player-meta">
-              ELO {profile.elo} {isMyTurn ? '· <span style="color:var(--green)">Your turn</span>' : '· Waiting...'}
-            </div>
-          </div>
+      {/* ── Player row ── */}
+      <div className="cg-prow cg-you">
+        <div className="cg-avatar">♟</div>
+        <div className="cg-pinfo">
+          <span className="cg-pname">{profile.handle || 'You'}</span>
+          <span className="cg-pmeta">ELO {profile.elo}</span>
         </div>
-        <div className={`chess-clock${isMyTurn?' my-turn':''}${clocks.w<30000?' danger':''}`}
-          aria-label={`Your clock: ${fmt(clocks.w)}`}>
+        <div className={`cg-clock${isMyTurn ? ' cg-clock-on' : ''}${clocks.w < 30000 ? ' cg-clock-low' : ''}`}>
           {fmt(clocks.w)}
         </div>
       </div>
 
-      {/* Action bar */}
-      <div className="game-action-bar" role="toolbar" aria-label="Game controls">
-        <button className="btn btn-icon" onClick={() => nav('/')} title="Home" aria-label="Back to home">←</button>
-        <button className="btn btn-icon" onClick={() => setShowChat(true)} title="Chat" aria-label="Open chat">💬</button>
-        <button className="btn btn-icon"
-          onClick={() => setShowVoice(v=>!v)} title="Voice" aria-label="Toggle voice"
-          style={{color:showVoice?'var(--cyan)':'var(--text-2)',borderColor:showVoice?'var(--cyan)':'var(--border)'}}>
-          🎤
-        </button>
-        <button className="btn btn-outline btn-sm" style={{flex:1}}
-          onClick={() => endGame('loss','Resigned')}>🏳 Resign</button>
-        <button className="btn btn-surface btn-sm" style={{flex:1}}
-          onClick={() => endGame('draw','Draw Agreed')}>🤝 Draw</button>
+      {/* ── Status bar ── */}
+      <div className="cg-status">
+        {gameOver ? (
+          <>
+            <span className={`cg-status-txt cg-${gameOver.outcome}`}>
+              {gameOver.outcome === 'win' ? '🏆 You won' : gameOver.outcome === 'loss' ? '💀 You lost' : '🤝 Draw'}
+              {' · '}{gameOver.reason}
+            </span>
+            <button className="cg-btn-new cg-btn-rematch" onClick={reset}>Play Again</button>
+          </>
+        ) : (
+          <span className="cg-status-txt">
+            {aiThink
+              ? `⟳ ${agent.name} thinking…`
+              : isMyTurn
+                ? '◉ Your turn — drag or click to move'
+                : '⌛ Waiting…'
+            }
+            {moveNum > 0 && <span className="cg-movenum"> · Move {moveNum}</span>}
+          </span>
+        )}
       </div>
 
-      {showChat && <ChatDrawer onClose={() => setShowChat(false)} agentName={agent.name} level={agent.level}/>}
-      {gameOver && <GameOverModal result={gameOver} onPlayAgain={resetGame}/>}
+      {/* ── Move history strip ── */}
+      {movePairs.length > 0 && (
+        <div className="cg-history" aria-label="Move history">
+          <div className="cg-history-inner">
+            {movePairs.map((pair, i) => (
+              <span key={i} className="cg-mv">
+                <span className="cg-mv-n">{i + 1}.</span>
+                <span className="cg-mv-w">{pair[0].san}</span>
+                {pair[1] && <span className="cg-mv-b">{pair[1].san}</span>}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ── Game Over modal ── */}
+      {gameOver && (
+        <GameOverModal
+          result={gameOver}
+          onPlayAgain={reset}
+        />
+      )}
     </div>
   )
 }

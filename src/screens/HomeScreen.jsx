@@ -61,7 +61,7 @@ export default function HomeScreen() {
     return () => obs.disconnect()
   }, [])
 
-  const handlePlay = () => authed ? nav('/game') : openAuth('signup')
+  const handlePlay = () => nav('/game')
 
   const winPct = (p) => Math.round((p.wins / p.games) * 100)
 
